@@ -1,6 +1,6 @@
 {
   "name": "aigentify",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "mcpName": "io.github.pooriaarab/aigentify",
   "description": "Audit agent readiness for directories and URLs; generate AGENTS.md, MCP manifests, JSON-LD offers, and discovery files with TypeScript.",
   "type": "module",
@@ -21,10 +21,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/pooriaarab/aigentify.git"
+    "url": "git+https://github.com/itsryanarmani/aigentify.git"
   },
-  "homepage": "https://github.com/pooriaarab/aigentify",
-  "bugs": "https://github.com/pooriaarab/aigentify/issues",
+  "homepage": "https://github.com/itsryanarmani/aigentify",
+  "bugs": "https://github.com/itsryanarmani/aigentify/issues",
   "keywords": [
     "agent-readiness",
     "ai-agents",

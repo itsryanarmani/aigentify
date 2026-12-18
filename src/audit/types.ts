@@ -1,12 +1,49 @@
 export type AuditStatus = 'pass' | 'fail' | 'warn' | 'na';
 export interface AuditCheck { id: string; status: AuditStatus; note: string; weight: number }
 export interface AuditGap { id: string; note: string; fix: string }
-export interface AuditReport { target: string; score: number; checks: AuditCheck[]; gaps: AuditGap[] }
+
+export interface BotReachabilityResult {
+  bot: string;
+  status: number;
+  contentType: string;
+  blocked: boolean;
+  robotsAllowed: boolean;
+}
+
+export interface AuditReport {
+  target: string;
+  score: number;
+  checks: AuditCheck[];
+  gaps: AuditGap[];
+  blocked?: boolean;
+  blockedReason?: string;
+  botReachability?: BotReachabilityResult[];
+  cdnManagedRobots?: boolean;
+}
+
+export interface FleetAuditEntry {
+  target: string;
+  score: number;
+  blocked: boolean;
+  blockedReason?: string;
+  blockedBots: string[];
+  topGaps: string[];
+  report: AuditReport;
+}
+
+export interface FleetAuditReport {
+  targets: number;
+  averageScore: number;
+  blockedCount: number;
+  results: FleetAuditEntry[];
+}
+
 export interface AuditOptions { fetch?: typeof globalThis.fetch }
 
 export interface Endpoint { status: number; contentType: string; text: string; headers?: Record<string, string> }
 export interface Snapshot {
-  agents: Endpoint; server: Endpoint; mcp: Endpoint; home: Endpoint; llms: Endpoint; sitemap: Endpoint;
+  agents: Endpoint; server: Endpoint; mcp: Endpoint; mcpCard: Endpoint; mcpEndpoint: Endpoint;
+  home: Endpoint; llms: Endpoint; sitemap: Endpoint; robots: Endpoint;
   wellKnown: Endpoint; openapi: Endpoint; agentsPage: Endpoint; poppy: Endpoint;
   // is-agentic-parity signals (URL targets only)
   notFound: Endpoint; homeMarkdown: Endpoint; homeAsAgent: Endpoint;
@@ -14,6 +51,11 @@ export interface Snapshot {
   authMd: Endpoint; apiCatalog: Endpoint; agentCard: Endpoint;
   // External-discovery round 3 (URL targets only)
   aiPlugin: Endpoint; external: ExternalDiscovery;
+  // Live bot reachability & WAF status (URL targets only)
+  botReachability: BotReachabilityResult[];
+  cdnManagedRobots: boolean;
+  blocked: boolean;
+  blockedReason?: string;
   honestText: string; hasMcp: boolean; networkFailure: boolean; isUrl: boolean;
 }
 

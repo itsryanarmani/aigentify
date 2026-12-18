@@ -6,11 +6,18 @@ import { ok, parseJson } from './audit/shared.js';
 import { probeExternalDiscovery } from './audit/external.js';
 import { auditGaps, buildChecks } from './audit/checks.js';
 import { scoreAuditChecks } from './audit/report.js';
+import { isWafChallenge } from './audit/signals.js';
+import { detectCdnManagedRobots, probeBotReachability } from './audit/bots.js';
+import { VERSION } from './constants.js';
 
-export type { AuditStatus, AuditCheck, AuditGap, AuditReport, AuditOptions } from './audit/types.js';
-export { scoreAuditChecks, formatAuditReport } from './audit/report.js';
+export type { AuditStatus, AuditCheck, AuditGap, AuditReport, AuditOptions, BotReachabilityResult, FleetAuditEntry, FleetAuditReport } from './audit/types.js';
+export { scoreAuditChecks, formatAuditReport, formatFleetReport } from './audit/report.js';
 
 const SKIPPED = new Set(['.git', 'node_modules', 'dist', 'coverage', '.next', '_reference_geoaeo']);
+const DEFAULT_UA = `Mozilla/5.0 (compatible; aigentify/${VERSION}; +https://github.com/itsryanarmani/aigentify)`;
+const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const HTML_ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8';
+const EMPTY_EP: Endpoint = { status: 404, contentType: '', text: '' };
 
 async function walkFiles(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -42,91 +49,109 @@ function offerBlock(text: string): string {
   return nextHeading?.index === undefined ? rest : rest.slice(0, match[0].length + nextHeading.index);
 }
 
+function fileEndpoint(present: boolean, contentType: string, text: string): Endpoint {
+  return { status: present ? 200 : 404, contentType, text };
+}
+
 async function directorySnapshot(directory: string): Promise<Snapshot> {
   const files = await walkFiles(directory);
   const agentsFile = findFile(files, 'AGENTS.md');
   const serverFile = findFile(files, 'server.json');
   const mcpFile = files.find(file => /(?:^|\/)\.mcp\.json$/.test(file.replaceAll('\\', '/')));
-  const packageFile = findFile(files, 'package.json');
-  const packageText = await readText(packageFile);
-  const hasMcpBin = /"(?:aigentify|[^"\n]*mcp[^"\n]*)"\s*:/i.test(packageText);
-  const agentsText = await readText(agentsFile);
-  const offerTexts = [agentsText, ...await Promise.all(files.filter(file => /\.(html?|json|jsonld|md|mdx|tsx|jsx|js|mjs|ts)$/.test(file)).map(readText))];
-  const llmsFile = findFile(files, 'llms.txt');
-  const sitemapFile = findFile(files, 'sitemap.xml');
-  const offerFiles = files.filter(file => /\.jsonld$|(?:^|\/)offer[^/]*\.(?:json|html?)$/i.test(file));
+  const packageText = await readText(findFile(files, 'package.json'));
+  const hasMcp = Boolean(mcpFile || serverFile || /"(?:aigentify|[^"\n]*mcp[^"\n]*)"\s*:/i.test(packageText));
+  const [agentsText, serverText, llmsText, sitemapText, robotsText] = await Promise.all([
+    readText(agentsFile), readText(serverFile), readText(findFile(files, 'llms.txt')), readText(findFile(files, 'sitemap.xml')), readText(findFile(files, 'robots.txt')),
+  ]);
+  const offerTexts = [agentsText, ...await Promise.all(files.filter(f => /\.(html?|json|jsonld|md|mdx|tsx|jsx|js|mjs|ts)$/.test(f)).map(readText))];
+  const offerFiles = files.filter(f => /\.jsonld$|(?:^|\/)offer[^/]*\.(?:json|html?)$/i.test(f));
   const honestText = [offerBlock(agentsText), ...await Promise.all(offerFiles.map(readText))].join('\n');
   return {
-    agents: { status: agentsFile ? 200 : 404, contentType: 'text/markdown', text: agentsText },
-    server: { status: serverFile ? 200 : 404, contentType: 'application/json', text: await readText(serverFile) },
-    mcp: { status: mcpFile || serverFile || hasMcpBin ? 200 : 404, contentType: '', text: '' },
+    agents: fileEndpoint(Boolean(agentsFile), 'text/markdown', agentsText),
+    server: fileEndpoint(Boolean(serverFile), 'application/json', serverText),
+    mcp: fileEndpoint(hasMcp, '', ''), mcpCard: EMPTY_EP, mcpEndpoint: EMPTY_EP,
     home: { status: 200, contentType: 'text/plain', text: offerTexts.join('\n') },
-    llms: { status: llmsFile ? 200 : 404, contentType: 'text/plain', text: await readText(llmsFile) },
-    sitemap: { status: sitemapFile ? 200 : 404, contentType: 'application/xml', text: await readText(sitemapFile) },
-    // advanced web signals are not meaningful for a repo directory — audited only for URL targets
-    wellKnown: { status: 404, contentType: '', text: '' }, openapi: { status: 404, contentType: '', text: '' }, agentsPage: { status: 404, contentType: '', text: '' },
-    poppy: { status: 404, contentType: '', text: '' },
-    notFound: { status: 404, contentType: '', text: '' }, homeMarkdown: { status: 404, contentType: '', text: '' }, homeAsAgent: { status: 404, contentType: '', text: '' },
-    authMd: { status: 404, contentType: '', text: '' }, apiCatalog: { status: 404, contentType: '', text: '' }, agentCard: { status: 404, contentType: '', text: '' },
-    aiPlugin: { status: 404, contentType: '', text: '' }, external: NO_EXTERNAL_DISCOVERY,
-    honestText, hasMcp: Boolean(mcpFile || serverFile || hasMcpBin), networkFailure: false, isUrl: false,
+    llms: fileEndpoint(Boolean(llmsText), 'text/plain', llmsText),
+    sitemap: fileEndpoint(Boolean(sitemapText), 'application/xml', sitemapText),
+    robots: fileEndpoint(Boolean(robotsText), 'text/plain', robotsText),
+    wellKnown: EMPTY_EP, openapi: EMPTY_EP, agentsPage: EMPTY_EP, poppy: EMPTY_EP,
+    notFound: EMPTY_EP, homeMarkdown: EMPTY_EP, homeAsAgent: EMPTY_EP, authMd: EMPTY_EP,
+    apiCatalog: EMPTY_EP, agentCard: EMPTY_EP, aiPlugin: EMPTY_EP, external: NO_EXTERNAL_DISCOVERY,
+    botReachability: [], cdnManagedRobots: detectCdnManagedRobots(robotsText), blocked: false,
+    honestText, hasMcp, networkFailure: false, isUrl: false,
   };
 }
 
 async function fetchText(fetcher: typeof globalThis.fetch, url: string, init?: RequestInit): Promise<Endpoint> {
   try {
-    const response = await fetcher(url, { signal: AbortSignal.timeout(8000), ...init });
-    const headers: Record<string, string> = {};
-    response.headers.forEach((value, key) => { headers[key.toLowerCase()] = value; });
-    return { status: response.status, contentType: response.headers.get('content-type') ?? '', text: await response.text(), headers };
+    const headers = new Headers(init?.headers);
+    if (!headers.has('user-agent')) headers.set('user-agent', DEFAULT_UA);
+    const response = await fetcher(url, { signal: AbortSignal.timeout(8000), ...init, headers });
+    const outHeaders: Record<string, string> = {};
+    response.headers.forEach((value, key) => { outHeaders[key.toLowerCase()] = value; });
+    return { status: response.status, contentType: response.headers.get('content-type') ?? '', text: await response.text(), headers: outHeaders };
   } catch { return { status: 0, contentType: '', text: '', headers: {} }; }
 }
 
-/** The product/brand name — from the A2A agent card, else the homepage <title>. */
 function productName(agentCard: Endpoint, home: Endpoint): string | null {
   const card = parseJson(agentCard.text);
   if (card && typeof card.name === 'string' && card.name.trim()) return card.name.trim();
   const title = /<title[^>]*>([^<]{2,120})<\/title>/i.exec(home.text)?.[1]?.trim();
-  // Drop a trailing " | tagline" / " - tagline" so "Content Rabbit | ..." → "Content Rabbit".
   return title ? title.split(/\s[|–—-]\s/)[0].trim() : null;
+}
+
+async function resolveHomeHtml(fetcher: typeof globalThis.fetch, base: string, rawHome: Endpoint): Promise<Endpoint> {
+  if (!ok(rawHome.status) || !/(?:^|;)\s*text\/markdown\b/i.test(rawHome.contentType)) return rawHome;
+  const htmlHome = await fetchText(fetcher, base, { headers: { 'user-agent': BROWSER_UA, accept: HTML_ACCEPT } });
+  return ok(htmlHome.status) && htmlHome.text ? htmlHome : rawHome;
+}
+
+function detectMcp(server: Endpoint, mcp: Endpoint, mcpCard: Endpoint, mcpEndpoint: Endpoint): boolean {
+  return ok(server.status) || ok(mcp.status) || ok(mcpCard.status) || ok(mcpEndpoint.status) || mcpEndpoint.status === 405;
 }
 
 async function urlSnapshot(target: string, fetcher: typeof globalThis.fetch): Promise<Snapshot> {
   const base = target.replace(/\/+$/, '');
-  // A path no real site serves — used to detect soft-404s (200 + app shell).
   const missingPath = `${base}/aigentify-probe-${'x'.repeat(8)}-404`;
-  const [agents, server, mcp, home, llms, sitemap, wellKnown, wellKnownCard, openapi, agentsPage,
+  const [agents, server, mcp, mcpCard, mcpEndpoint, rawHome, llms, sitemap, robots, wellKnown, wellKnownCard, openapi, agentsPage,
     notFound, homeMarkdown, homeAsAgent, authMd, apiCatalog, aiPlugin, poppy] = await Promise.all([
     fetchText(fetcher, `${base}/agents.md`), fetchText(fetcher, `${base}/server.json`), fetchText(fetcher, `${base}/.well-known/mcp`),
-    fetchText(fetcher, base), fetchText(fetcher, `${base}/llms.txt`), fetchText(fetcher, `${base}/sitemap.xml`),
+    fetchText(fetcher, `${base}/.well-known/mcp/server-card.json`), fetchText(fetcher, `${base}/mcp`),
+    fetchText(fetcher, base, { headers: { accept: HTML_ACCEPT } }), fetchText(fetcher, `${base}/llms.txt`),
+    fetchText(fetcher, `${base}/sitemap.xml`), fetchText(fetcher, `${base}/robots.txt`),
     fetchText(fetcher, `${base}/.well-known/agent.json`), fetchText(fetcher, `${base}/.well-known/agent-card.json`),
-    fetchText(fetcher, `${base}/openapi.json`), fetchText(fetcher, `${base}/agents`),
-    fetchText(fetcher, missingPath),
-    fetchText(fetcher, base, { headers: { accept: 'text/markdown' } }),
-    fetchText(fetcher, base, { headers: { 'user-agent': 'ora-agent' } }),
-    fetchText(fetcher, `${base}/auth.md`),
-    fetchText(fetcher, `${base}/.well-known/api-catalog`),
-    fetchText(fetcher, `${base}/.well-known/ai-plugin.json`),
-    fetchText(fetcher, `${base}/.well-known/poppy.json`),
+    fetchText(fetcher, `${base}/openapi.json`), fetchText(fetcher, `${base}/agents`), fetchText(fetcher, missingPath),
+    fetchText(fetcher, base, { headers: { accept: 'text/markdown' } }), fetchText(fetcher, base, { headers: { 'user-agent': 'ora-agent' } }),
+    fetchText(fetcher, `${base}/auth.md`), fetchText(fetcher, `${base}/.well-known/api-catalog`),
+    fetchText(fetcher, `${base}/.well-known/ai-plugin.json`), fetchText(fetcher, `${base}/.well-known/poppy.json`),
   ]);
-  // agent-card.json is the same URL as the well-known probe above — reuse the response instead of fetching twice.
-  const agentCard = wellKnownCard;
-  const endpoints = [agents, server, mcp, home, llms, sitemap];
-  // either well-known agent manifest counts
-  const wk = ok(wellKnown.status) ? wellKnown : wellKnownCard;
-  // External-discovery probe — only when the site itself resolved (skip on total network failure).
-  const external = endpoints.every((item) => item.status === 0)
-    ? NO_EXTERNAL_DISCOVERY
-    : await probeExternalDiscovery(fetcher, base, productName(agentCard, home));
-  return { agents, server, mcp, home, llms, sitemap, wellKnown: wk, openapi, agentsPage, poppy,
-    notFound, homeMarkdown, homeAsAgent, authMd, apiCatalog, agentCard, aiPlugin, external,
-    honestText: [home.text, offerBlock(agents.text)].join('\n'), hasMcp: server.status >= 200 && server.status < 400 || mcp.status >= 200 && mcp.status < 400, networkFailure: endpoints.every(item => item.status === 0), isUrl: true };
+  const home = await resolveHomeHtml(fetcher, base, rawHome);
+  const networkFailure = [agents, server, mcp, mcpCard, mcpEndpoint, home, llms, sitemap].every(i => i.status === 0);
+  const blocked = !networkFailure && isWafChallenge(home);
+  const [external, botReachability] = networkFailure
+    ? [NO_EXTERNAL_DISCOVERY, []]
+    : await Promise.all([
+        probeExternalDiscovery(fetcher, base, productName(wellKnownCard, home)),
+        probeBotReachability(base, robots.text, (url, init) => fetchText(fetcher, url, init)),
+      ]);
+  return {
+    agents, server, mcp, mcpCard, mcpEndpoint, home, llms, sitemap, robots,
+    wellKnown: ok(wellKnown.status) ? wellKnown : wellKnownCard, openapi, agentsPage, poppy,
+    notFound, homeMarkdown, homeAsAgent, authMd, apiCatalog, agentCard: wellKnownCard, aiPlugin, external,
+    botReachability, cdnManagedRobots: detectCdnManagedRobots(robots.text), blocked,
+    blockedReason: blocked ? `HTTP ${home.status} WAF/bot-challenge page detected on ${base}` : undefined,
+    honestText: [home.text, offerBlock(agents.text)].join('\n'),
+    hasMcp: detectMcp(server, mcp, mcpCard, mcpEndpoint), networkFailure, isUrl: true,
+  };
 }
 
 export async function auditTarget(target: string, options: AuditOptions = {}): Promise<AuditReport> {
   const targetStat = await stat(target).catch(() => undefined);
   const snapshot = targetStat?.isDirectory() ? await directorySnapshot(target) : await urlSnapshot(target, options.fetch ?? globalThis.fetch);
   const checks = buildChecks(snapshot);
-  const gaps = auditGaps(checks);
-  return { target, score: scoreAuditChecks(checks), checks, gaps };
+  const report: AuditReport = { target, score: scoreAuditChecks(checks), checks, gaps: auditGaps(checks) };
+  if (snapshot.blocked) { report.blocked = true; report.blockedReason = snapshot.blockedReason; }
+  if (snapshot.botReachability.length) report.botReachability = snapshot.botReachability;
+  if (snapshot.cdnManagedRobots) report.cdnManagedRobots = true;
+  return report;
 }
