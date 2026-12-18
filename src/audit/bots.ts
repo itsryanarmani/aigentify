@@ -1,19 +1,9 @@
-import type { BotReachabilityResult, Endpoint } from './types.js';
+import type { AuditStatus, BotReachabilityResult, Endpoint, Snapshot } from './types.js';
 import { isWafChallenge } from './signals.js';
 
-export const LIVE_AI_BOTS = [
-  'GPTBot',
-  'OAI-SearchBot',
-  'ChatGPT-User',
-  'ClaudeBot',
-  'PerplexityBot',
-  'meta-webindexer',
-] as const;
+export const LIVE_AI_BOTS = ['GPTBot', 'OAI-SearchBot', 'ChatGPT-User', 'ClaudeBot', 'PerplexityBot', 'meta-webindexer'] as const;
 
-interface RobotsGroup {
-  agents: string[];
-  rules: Array<{ allow: boolean; path: string }>;
-}
+interface RobotsGroup { agents: string[]; rules: Array<{ allow: boolean; path: string }> }
 
 function parseGroups(robotsTxt: string): RobotsGroup[] {
   const groups: RobotsGroup[] = [];
@@ -25,28 +15,20 @@ function parseGroups(robotsTxt: string): RobotsGroup[] {
     const field = match[1].toLowerCase();
     const value = match[2];
     if (field === 'user-agent') {
-      if (!group || sealed) {
-        group = { agents: [], rules: [] };
-        groups.push(group);
-        sealed = false;
-      }
+      if (!group || sealed) { group = { agents: [], rules: [] }; groups.push(group); sealed = false; }
       group.agents.push(value.split(/\s/)[0].toLowerCase());
       continue;
     }
     if (!group) continue;
     sealed = true;
-    if ((field === 'allow' || field === 'disallow') && value) {
-      group.rules.push({ allow: field === 'allow', path: value });
-    }
+    if ((field === 'allow' || field === 'disallow') && value) group.rules.push({ allow: field === 'allow', path: value });
   }
   return groups;
 }
 
 function ruleMatches(rulePath: string, targetPath: string): boolean {
   const anchored = rulePath.endsWith('$');
-  const pattern = (anchored ? rulePath.slice(0, -1) : rulePath)
-    .replace(/[.+?^{}()|[\]\\]/g, '\\$&')
-    .replaceAll('*', '.*');
+  const pattern = (anchored ? rulePath.slice(0, -1) : rulePath).replace(/[.+?^{}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
   return new RegExp(`^${pattern}${anchored ? '$' : ''}`).test(targetPath);
 }
 
@@ -66,11 +48,8 @@ export function disallowedAgents(robotsTxt: string, agents: readonly string[], p
 
 export function detectCdnManagedRobots(robotsTxt: string): boolean {
   if (!robotsTxt) return false;
-  const hasManagedMarker =
-    /#\s*BEGIN\s+Cloudflare\s+Managed\s+content/i.test(robotsTxt) ||
-    /Content-Signal\s*:/i.test(robotsTxt);
-  if (!hasManagedMarker) return false;
-  return disallowedAgents(robotsTxt, LIVE_AI_BOTS).length > 0;
+  const managed = /#\s*BEGIN\s+Cloudflare\s+Managed\s+content/i.test(robotsTxt) || /Content-Signal\s*:/i.test(robotsTxt);
+  return managed && disallowedAgents(robotsTxt, LIVE_AI_BOTS).length > 0;
 }
 
 export async function probeBotReachability(
@@ -81,20 +60,25 @@ export async function probeBotReachability(
   const blockedByRobots = new Set(disallowedAgents(robotsTxt, LIVE_AI_BOTS));
   return Promise.all(
     LIVE_AI_BOTS.map(async (bot) => {
-      const res = await fetchOne(base, {
-        headers: {
-          'user-agent': bot,
-          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        },
-      });
+      const res = await fetchOne(base, { headers: { 'user-agent': bot, accept: 'text/html,application/xhtml+xml,*/*;q=0.8' } });
       const blocked = res.status === 403 || res.status === 429 || res.status === 503 || isWafChallenge(res);
-      return {
-        bot,
-        status: res.status,
-        contentType: res.contentType,
-        blocked,
-        robotsAllowed: !blockedByRobots.has(bot),
-      };
+      return { bot, status: res.status, contentType: res.contentType, blocked, robotsAllowed: !blockedByRobots.has(bot) };
     }),
   );
+}
+
+export function aiBotReachabilityStatus(urlOnly: boolean, snapshot: Snapshot): AuditStatus {
+  if (!urlOnly) return 'na';
+  if (snapshot.cdnManagedRobots) return 'fail';
+  return snapshot.botReachability.some((b) => b.blocked || !b.robotsAllowed) ? 'fail' : 'pass';
+}
+
+export function aiBotReachabilityNote(status: AuditStatus, snapshot: Snapshot): string {
+  if (status === 'na') return 'Not audited (no served web surface).';
+  if (status === 'pass') return `All ${snapshot.botReachability.length} AI bots reached / cleanly.`;
+  const parts: string[] = [];
+  if (snapshot.cdnManagedRobots) parts.push('CDN-managed robots.txt override blocks AI bots');
+  const blocked = snapshot.botReachability.filter((b) => b.blocked || !b.robotsAllowed);
+  if (blocked.length) parts.push(`Blocked: ${blocked.map((b) => (b.blocked ? `${b.bot} (HTTP ${b.status})` : `${b.bot} (robots.txt)`)).join(', ')}`);
+  return `${parts.join('; ')}.`;
 }

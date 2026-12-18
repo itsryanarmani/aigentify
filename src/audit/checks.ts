@@ -3,6 +3,7 @@ import type { AuditCheck, AuditGap, AuditStatus, Endpoint, Snapshot } from './ty
 import { ok, parseJson } from './shared.js';
 import { hasBodyContent, hasRateLimitHeaders, looksLikeHomepage, looksMarkdown, orgSchemaStatus } from './signals.js';
 import { poppyNote, poppyStatus } from './poppy.js';
+import { aiBotReachabilityNote, aiBotReachabilityStatus } from './bots.js';
 
 const WEIGHTS: Record<string, number> = {
   'agents-md': 15, 'agents-md-public-safe': 10, 'server-json': 15, mcp: 15,
@@ -35,7 +36,7 @@ const FIXES: Record<string, string> = {
   'content-without-js': 'Server-side render the homepage so crawlers without JS see an <h1> and 500+ characters of real text.',
   'org-schema': 'Add Organization JSON-LD with both contactPoint (email/phone + contactType) and address (PostalAddress).',
   'crawler-reachable': 'Let major agent User-Agents (GPTBot, ClaudeBot, ora-agent, ...) reach the homepage. Narrow WAF/bot rules that block them.',
-  'ai-bot-reachability': 'Allow GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot, PerplexityBot, and meta-webindexer in WAF and disable CDN-managed robots.txt Disallow overrides.',
+  'ai-bot-reachability': 'Allow major AI bots in WAF and disable CDN-managed robots.txt Disallow overrides.',
   'rate-limit-headers': 'Return standard RateLimit-Limit/RateLimit-Remaining/RateLimit-Reset headers (plus Retry-After on 429) so agents can self-throttle.',
   'auth-md': 'Publish /auth.md — a markdown guide describing how an agent authenticates (API key or OAuth) and where to get credentials.',
   'api-catalog': 'Publish /.well-known/api-catalog (RFC 9727 linkset) pointing agents at your OpenAPI spec(s) and API docs.',
@@ -107,13 +108,8 @@ function advancedStatus(ctx: CheckContext, endpoint: Endpoint): AuditStatus {
 
 function agentsMdStatus(ctx: CheckContext): AuditStatus { return ctx.snapshot.agents.status === 0 ? 'warn' : ctx.agentsPresent ? 'pass' : 'fail'; }
 function publicSafeStatus(ctx: CheckContext): AuditStatus { return !ctx.agentsPresent ? (ctx.snapshot.agents.status === 0 ? 'warn' : 'na') : publicSafe(ctx.snapshot.agents.text) ? 'pass' : 'warn'; }
-function serverJsonStatus(ctx: CheckContext): AuditStatus {
-  if (ctx.snapshot.server.status === 0) return 'warn';
-  if (!ctx.snapshot.hasMcp) return 'na';
-  if (ctx.serverInfo?.valid) return 'pass';
-  if (ok(ctx.snapshot.mcpCard.status) && parseJson(ctx.snapshot.mcpCard.text)) return 'pass';
-  return 'fail';
-}
+function hasMcpCard(ctx: CheckContext): boolean { return ok(ctx.snapshot.mcpCard.status) && Boolean(parseJson(ctx.snapshot.mcpCard.text)); }
+function serverJsonStatus(ctx: CheckContext): AuditStatus { return ctx.snapshot.server.status === 0 ? 'warn' : !ctx.snapshot.hasMcp ? 'na' : (ctx.serverInfo?.valid || hasMcpCard(ctx)) ? 'pass' : 'fail'; }
 function mcpStatus(ctx: CheckContext): AuditStatus { return ctx.snapshot.networkFailure ? 'warn' : ctx.snapshot.hasMcp ? 'pass' : 'fail'; }
 function offerStatus(ctx: CheckContext): AuditStatus { return ctx.snapshot.home.status === 0 ? 'warn' : ctx.offerFound ? 'pass' : 'fail'; }
 function honestStatus(ctx: CheckContext): AuditStatus { return !ctx.offerFound && !ctx.agentsPresent ? (ctx.snapshot.home.status === 0 ? 'warn' : 'na') : hasUrgency(ctx.snapshot.honestText) ? 'warn' : 'pass'; }
@@ -159,9 +155,7 @@ function markdownAltStatus(ctx: CheckContext): AuditStatus {
   return found ? 'pass' : 'warn';
 }
 
-function isObject(value: unknown): boolean {
-  return typeof value === 'object' && value !== null;
-}
+const isObject = (value: unknown): boolean => typeof value === 'object' && value !== null;
 
 function hasPluginName(manifest: Record<string, unknown>): boolean {
   return ['name_for_model', 'name_for_human'].some((key) => {
@@ -177,15 +171,9 @@ function aiPluginStatus(ctx: CheckContext): AuditStatus {
   return hasPluginName(aiPluginManifest) && isObject(aiPluginManifest.api) && isObject(aiPluginManifest.auth) ? 'pass' : 'warn';
 }
 
-function registryStatus(ctx: CheckContext, found: boolean): AuditStatus {
-  return !ctx.urlOnly ? 'na' : found ? 'pass' : 'warn';
-}
+const registryStatus = (ctx: CheckContext, found: boolean): AuditStatus => !ctx.urlOnly ? 'na' : found ? 'pass' : 'warn';
 
-function registryNote(status: AuditStatus, pass: string, fallback: string): string {
-  if (status === 'pass') return pass;
-  if (status === 'na') return 'Not audited (no served web surface).';
-  return fallback;
-}
+const registryNote = (status: AuditStatus, pass: string, fallback: string): string => status === 'pass' ? pass : status === 'na' ? 'Not audited (no served web surface).' : fallback;
 
 const SPECS: CheckSpec[] = [
   {
@@ -201,11 +189,7 @@ const SPECS: CheckSpec[] = [
   {
     id: 'server-json',
     status: serverJsonStatus,
-    note: (ctx) => ctx.serverInfo?.valid
-      ? ctx.serverInfo.reason
-      : ok(ctx.snapshot.mcpCard.status) && parseJson(ctx.snapshot.mcpCard.text)
-        ? 'MCP server card is valid at /.well-known/mcp/server-card.json.'
-        : ctx.serverInfo?.reason ?? (!ctx.snapshot.hasMcp ? 'No MCP surface was detected.' : 'server.json is missing.'),
+    note: (ctx) => ctx.serverInfo?.valid ? ctx.serverInfo.reason : hasMcpCard(ctx) ? 'MCP server card is valid at /.well-known/mcp/server-card.json.' : ctx.serverInfo?.reason ?? (!ctx.snapshot.hasMcp ? 'No MCP surface was detected.' : 'server.json is missing.'),
   },
   {
     id: 'mcp',
@@ -277,26 +261,7 @@ const SPECS: CheckSpec[] = [
     status: (ctx) => !ctx.urlOnly ? 'na' : looksLikeHomepage(ctx.snapshot.homeAsAgent, ctx.snapshot.home) ? 'pass' : 'warn',
     note: (_ctx, status) => webNote(status, 'The homepage is reachable by an agent User-Agent.', 'An agent User-Agent could not reach the homepage.'),
   },
-  {
-    id: 'ai-bot-reachability',
-    status: (ctx) => {
-      if (!ctx.urlOnly) return 'na';
-      if (ctx.snapshot.cdnManagedRobots) return 'fail';
-      const blocked = ctx.snapshot.botReachability.filter((b) => b.blocked || !b.robotsAllowed);
-      return blocked.length === 0 ? 'pass' : 'fail';
-    },
-    note: (ctx, status) => {
-      if (status === 'na') return 'Not audited (no served web surface).';
-      if (status === 'pass') return `All ${ctx.snapshot.botReachability.length} AI bots reached / cleanly.`;
-      const parts: string[] = [];
-      if (ctx.snapshot.cdnManagedRobots) parts.push('CDN-managed robots.txt override blocks AI bots');
-      const blocked = ctx.snapshot.botReachability.filter((b) => b.blocked || !b.robotsAllowed);
-      if (blocked.length) {
-        parts.push(`Blocked: ${blocked.map((b) => (b.blocked ? `${b.bot} (HTTP ${b.status})` : `${b.bot} (robots.txt)`)).join(', ')}`);
-      }
-      return `${parts.join('; ')}.`;
-    },
-  },
+  { id: 'ai-bot-reachability', status: (ctx) => aiBotReachabilityStatus(ctx.urlOnly, ctx.snapshot), note: (ctx, status) => aiBotReachabilityNote(status, ctx.snapshot) },
   {
     id: 'rate-limit-headers',
     status: (ctx) => !ctx.urlOnly ? 'na' : hasRateLimitHeaders([ctx.snapshot.openapi, ctx.snapshot.server, ctx.snapshot.home]) ? 'pass' : 'warn',

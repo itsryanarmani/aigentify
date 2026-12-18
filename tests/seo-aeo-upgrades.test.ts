@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { auditFleet, auditTarget, formatFleetReport } from '../src/audit.js';
+import { auditFleet, auditTarget, formatFleetReport } from '../src/index.js';
 import { detectCdnManagedRobots } from '../src/audit/bots.js';
 
 describe('aigentify v0.6.0 upgrades', () => {
