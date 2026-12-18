@@ -48,9 +48,22 @@ export function orgSchemaStatus(html: string): 'pass' | 'warn' {
   return orgNodes.some(node => isMeaningfulValue(node.contactPoint) && isMeaningfulValue(node.address)) ? 'pass' : 'warn';
 }
 
+const WAF_CHALLENGE_RE =
+  /attention required!\s*\|\s*cloudflare|cf-browser-verification|just a moment\.\.\.|challenge-platform|_cf_chl_opt|checking your browser|ddos protection by cloudflare|sorry,\s*you have been blocked|captcha|access denied|are you a (?:human|robot)|request blocked/i;
+
+export function isWafChallenge(endpoint: Endpoint): boolean {
+  if (endpoint.status !== 403 && endpoint.status !== 429 && endpoint.status !== 503) return false;
+  if (!endpoint.text.trim()) return true;
+  if (WAF_CHALLENGE_RE.test(endpoint.text)) return true;
+  return /<meta\b[^>]*noindex/i.test(endpoint.text);
+}
+
 export function looksLikeHomepage(agentResponse: Endpoint, home: Endpoint): boolean {
   if (!ok(agentResponse.status)) return false;
-  if (/captcha|access denied|are you a (?:human|robot)|checking your browser|request blocked/i.test(agentResponse.text)) return false;
+  if (WAF_CHALLENGE_RE.test(agentResponse.text)) return false;
+  if (/(?:^|;)\s*text\/markdown\b/i.test(agentResponse.contentType) && agentResponse.text.trim().length > 0) {
+    return true;
+  }
   if (!ok(home.status) || !home.text.trim()) return agentResponse.text.trim().length > 0;
   return agentResponse.text.length >= home.text.length * 0.5;
 }
