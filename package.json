@@ -66,6 +66,12 @@
     "@types/node": "^22.15.0",
     "tsup": "^8.5.0",
     "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "domutils": ">=4.1.0",
+    "parse5": ">=8.1.1",
+    "css-what": ">=8.1.0",
+    "tinypool": ">=2.1.2"
   }
 }
